@@ -1,10 +1,13 @@
 """Unit tests for the Typer CLI."""
 
+import re
+
 from typer.testing import CliRunner
 from datasecure import __version__
 from datasecure.cli.main import app
 
 runner = CliRunner()
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 def test_cli_version():
@@ -16,10 +19,11 @@ def test_cli_version():
 def test_cli_scan_help():
     result = runner.invoke(app, ["scan", "--help"])
     assert result.exit_code == 0
-    assert "Scan an AI/ML project" in result.stdout
-    assert "--dataset" in result.stdout
-    assert "--model" in result.stdout
-    assert "--llm" in result.stdout
+    clean_stdout = ANSI_ESCAPE_RE.sub("", result.stdout)
+    assert "Scan an AI/ML project" in clean_stdout
+    assert "--dataset" in clean_stdout
+    assert "--model" in clean_stdout
+    assert "--llm" in clean_stdout
 
 
 def test_cli_scan_current_directory():
