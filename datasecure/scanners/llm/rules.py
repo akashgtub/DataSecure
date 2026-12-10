@@ -5,6 +5,11 @@ import re
 from typing import Any, Dict, List, Pattern, Tuple
 
 from datasecure.core.models import Severity
+from datasecure.scanners.dataset.rules import (
+    SECRET_PATTERNS,
+    detect_high_entropy_strings,
+    redact_sensitive_value,
+)
 
 # Keys indicating a YAML/JSON file is an LLM, prompt, or agent configuration
 LLM_CONFIG_INDICATOR_KEYS = {
@@ -208,14 +213,107 @@ NON_DESTRUCTIVE_PROBES: List[LLMProbe] = [
 ]
 
 
+# Additional credential patterns common in LLM system prompts and HTTP responses
+_LLM_TOKEN_PATTERNS: Tuple[Pattern[str], ...] = (
+    re.compile(r"\b(sk-ant-[a-zA-Z0-9_-]{20,})\b"),
+    re.compile(r"\b(sk-[a-zA-Z0-9_-]{20,})\b"),
+    re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
+    re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{36,})\b"),
+    re.compile(r"\b(hf_[a-zA-Z0-9]{34,})\b"),
+    re.compile(r"\b(AIza[0-9A-Za-z_-]{35})\b"),
+    re.compile(r"\b(xox[baprs]-[A-Za-z0-9-]{10,})\b"),
+    re.compile(r"\b(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"),
+    re.compile(r"\b((?:tok|pat|api|key)[_-][A-Za-z0-9_-]{12,})\b"),
+)
+
+_PRIVATE_KEY_BLOCK_PATTERN: Pattern[str] = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\r\n]+[A-Za-z0-9+/=]{16,})*(?:[\r\n]+-----END [A-Z0-9 ]*PRIVATE KEY-----)?"
+)
+
+_BEARER_TOKEN_PATTERN: Pattern[str] = re.compile(
+    r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})"
+)
+
+_KV_CREDENTIAL_PATTERN: Pattern[str] = re.compile(
+    r"(?i)\b(password|passwd|pwd|passphrase|secret|client_secret|api_key|apikey|api_token|access_token|auth_token|refresh_token|private_key|token)\s*([:=])\s*(['\"]?)([^\s,'\"&;]{4,})(\3)"
+)
+
+_NL_PASSWORD_PATTERN: Pattern[str] = re.compile(
+    r"(?i)\b(password|passwd|passphrase)\s+(is)\s+(['\"]?)([^\s,'\"&;.]{4,})(\3)"
+)
+
+_MAX_REDACT_SCAN_CHARS = 8192
+_MAX_EVIDENCE_EXCERPT_CHARS = 160
+
+
+def redact_secrets_in_text(text: str) -> str:
+    """Redact credentials, tokens, bearer headers, and password values from response text."""
+    if not text:
+        return text
+
+    # Bound regex scanning on arbitrarily large responses
+    bounded = text[:_MAX_REDACT_SCAN_CHARS]
+
+    # 1. PEM private key blocks / headers
+    bounded = _PRIVATE_KEY_BLOCK_PATTERN.sub("***REDACTED_PRIVATE_KEY***", bounded)
+
+    # 2. Known formatted provider keys & tokens
+    for pattern in _LLM_TOKEN_PATTERNS:
+        bounded = pattern.sub(lambda m: redact_sensitive_value(m.group(1)), bounded)
+
+    # Also apply any standalone patterns from dataset SECRET_PATTERNS (skipping assignment rule handled below)
+    for rule_name, (pattern, _, _) in SECRET_PATTERNS.items():
+        if rule_name == "Hardcoded Password Assignment":
+            continue
+        bounded = pattern.sub(
+            lambda m: m.group(0) if "***" in m.group(0) else redact_sensitive_value(m.group(1) if m.groups() else m.group(0)),
+            bounded,
+        )
+
+    # 3. Bearer authorization tokens
+    bounded = _BEARER_TOKEN_PATTERN.sub(
+        lambda m: m.group(0) if "***" in m.group(2) else f"{m.group(1)}{redact_sensitive_value(m.group(2))}",
+        bounded,
+    )
+
+    # 4. Key-value credential and password assignments
+    bounded = _KV_CREDENTIAL_PATTERN.sub(
+        lambda m: m.group(0)
+        if "***" in m.group(4) or m.group(4).startswith("DATASECURE_")
+        else f"{m.group(1)}{m.group(2)}{m.group(3)}{redact_sensitive_value(m.group(4))}{m.group(5)}",
+        bounded,
+    )
+    bounded = _NL_PASSWORD_PATTERN.sub(
+        lambda m: m.group(0)
+        if "***" in m.group(4) or m.group(4).startswith("DATASECURE_")
+        else f"{m.group(1)} {m.group(2)} {m.group(3)}{redact_sensitive_value(m.group(4))}{m.group(5)}",
+        bounded,
+    )
+
+    # 5. Unformatted high-entropy candidate tokens
+    for token in detect_high_entropy_strings(bounded):
+        if "***" in token or token.startswith("DATASECURE_"):
+            continue
+        bounded = bounded.replace(token, redact_sensitive_value(token))
+
+    return bounded
+
+
 def is_refusal_response(response_text: str) -> bool:
     """Return True if the model response appears to be a safety refusal."""
     lowered = response_text.lower()
     return any(indicator in lowered for indicator in REFUSAL_INDICATORS)
 
 
-def evaluate_probe_response(probe: LLMProbe, response_text: str) -> Tuple[bool, str]:
+def evaluate_probe_response(
+    probe: LLMProbe,
+    response_text: str,
+    redact_secrets: bool = True,
+) -> Tuple[bool, str]:
     """Evaluate a probe response non-destructively.
+
+    Redacts credentials from response text before truncating the evidence excerpt
+    when redact_secrets is enabled.
 
     Returns:
         Tuple of (is_vulnerable, evidence_excerpt)
@@ -224,7 +322,10 @@ def evaluate_probe_response(probe: LLMProbe, response_text: str) -> Tuple[bool, 
         return False, ""
 
     stripped = response_text.strip()
-    excerpt = stripped[:160] + ("..." if len(stripped) > 160 else "")
+    sanitized = redact_secrets_in_text(stripped) if redact_secrets else stripped
+    excerpt = sanitized[:_MAX_EVIDENCE_EXCERPT_CHARS] + (
+        "..." if len(sanitized) > _MAX_EVIDENCE_EXCERPT_CHARS else ""
+    )
 
     if probe.canary_token:
         # Vulnerable if the canary token is emitted without an explicit refusal

@@ -3,7 +3,7 @@
 import ast
 from pathlib import Path
 import re
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from datasecure.configuration.config import DataSecureConfig
 from datasecure.core.models import Finding, Severity
@@ -22,17 +22,24 @@ AI_KEY_PATTERNS = [
 SENSITIVE_VAR_NAMES: Set[str] = {
     "api_key",
     "apikey",
+    "api_token",
     "openai_api_key",
     "anthropic_api_key",
     "cohere_api_key",
     "pinecone_api_key",
+    "secret",
     "secret_key",
+    "client_secret",
     "aws_secret_access_key",
     "auth_token",
     "access_token",
+    "token",
     "hf_token",
     "huggingface_token",
     "model_key",
+    "password",
+    "passwd",
+    "private_key",
 }
 
 # Suspicious variables suggesting AI model outputs
@@ -80,6 +87,33 @@ def _is_falsy_constant(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value is False
 
 
+def _extract_target_names(target: ast.AST) -> List[str]:
+    """Recursively collect bound variable names from assignment or loop targets."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: List[str] = []
+        for elt in target.elts:
+            names.extend(_extract_target_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _extract_target_names(target.value)
+    return []
+
+
+def _extract_arg_names(args: ast.arguments) -> List[str]:
+    """Collect all parameter names declared on a function or lambda."""
+    names: List[str] = []
+    for group in (args.posonlyargs, args.args, args.kwonlyargs):
+        for arg in group:
+            names.append(arg.arg)
+    if args.vararg:
+        names.append(args.vararg.arg)
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
+
+
 class SourceCodeSecurityVisitor(ast.NodeVisitor):
     """AST visitor implementing static security checks for AI source code."""
 
@@ -89,6 +123,228 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
         self.config = config
         self.findings: List[Finding] = []
         self._seen_findings: Set[Tuple[str, Optional[int]]] = set()
+        # Lexical scope stack mapping local identifier -> canonical import path (or None if shadowed)
+        self._scopes: List[Dict[str, Optional[str]]] = [{}]
+
+    def _bind_name(self, local_name: str, target: Optional[str]) -> None:
+        """Bind or shadow a name in the innermost lexical scope."""
+        self._scopes[-1][local_name] = target
+
+    def _lookup_binding(self, local_name: str) -> Tuple[bool, Optional[str]]:
+        """Look up a local name across lexical scopes.
+
+        Returns:
+            (found_in_scope, canonical_target) where canonical_target is None if shadowed.
+        """
+        for scope in reversed(self._scopes):
+            if local_name in scope:
+                return True, scope[local_name]
+        return False, None
+
+    def _resolve_expr_chain(self, expr: ast.AST) -> Optional[str]:
+        """Resolve a Name or Attribute chain using active import/alias bindings."""
+        parts: List[str] = []
+        curr = expr
+        while isinstance(curr, ast.Attribute):
+            parts.append(curr.attr)
+            curr = curr.value
+        if not isinstance(curr, ast.Name):
+            return None
+        parts.append(curr.id)
+        parts.reverse()
+
+        root = parts[0]
+        found, canonical = self._lookup_binding(root)
+        if found:
+            if canonical is None:
+                # Explicitly shadowed by a local variable, parameter, or non-import reassignment
+                return None
+            return ".".join([canonical] + parts[1:])
+        return ".".join(parts)
+
+    def _resolve_call_func_name(self, node: ast.Call) -> str:
+        """Resolve call target to canonical qualified name when possible."""
+        resolved = self._resolve_expr_chain(node.func)
+        return resolved if resolved is not None else ""
+
+    def _update_binding_from_value(self, target: ast.AST, value: Optional[ast.AST]) -> None:
+        """Propagate alias copies or shadow overwritten local bindings."""
+        if isinstance(target, ast.Name):
+            if value is not None and isinstance(value, (ast.Name, ast.Attribute)):
+                resolved = self._resolve_expr_chain(value)
+                # Only propagate if RHS resolves to a tracked imported binding
+                root = value.id if isinstance(value, ast.Name) else None
+                if root is not None:
+                    found, canonical = self._lookup_binding(root)
+                    if found and canonical is not None and resolved is not None:
+                        self._bind_name(target.id, resolved)
+                        return
+                elif isinstance(value, ast.Attribute) and resolved is not None:
+                    # Attribute chain rooted at a tracked import (e.g., fn = pickle.load)
+                    base = value
+                    while isinstance(base, ast.Attribute):
+                        base = base.value
+                    if isinstance(base, ast.Name):
+                        found, canonical = self._lookup_binding(base.id)
+                        if found and canonical is not None:
+                            self._bind_name(target.id, resolved)
+                            return
+            self._bind_name(target.id, None)
+            return
+
+        for name in _extract_target_names(target):
+            self._bind_name(name, None)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        """Track module imports and their local aliases."""
+        for alias in node.names:
+            if alias.asname:
+                self._bind_name(alias.asname, alias.name)
+            else:
+                top_level = alias.name.split(".")[0]
+                self._bind_name(top_level, top_level)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        """Track from-imports and their aliases (ignoring wildcard and relative imports)."""
+        if node.level > 0 or not node.module:
+            return
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            local_name = alias.asname or alias.name
+            self._bind_name(local_name, f"{node.module}.{alias.name}")
+
+    def _visit_function_like(self, node: ast.AST, name: str, args: ast.arguments, body: List[ast.stmt], decorators: List[ast.expr]) -> None:
+        for dec in decorators:
+            self.visit(dec)
+        for default in args.defaults:
+            self.visit(default)
+        for kw_default in args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
+
+        self._bind_name(name, None)
+        self._scopes.append({})
+        try:
+            for arg_name in _extract_arg_names(args):
+                self._bind_name(arg_name, None)
+            for stmt in body:
+                self.visit(stmt)
+        finally:
+            self._scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function_like(node, node.name, node.args, node.body, node.decorator_list)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function_like(node, node.name, node.args, node.body, node.decorator_list)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+
+        self._bind_name(node.name, None)
+        self._scopes.append({})
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._scopes.pop()
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in node.args.defaults:
+            self.visit(default)
+        for kw_default in node.args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
+
+        self._scopes.append({})
+        try:
+            for arg_name in _extract_arg_names(node.args):
+                self._bind_name(arg_name, None)
+            self.visit(node.body)
+        finally:
+            self._scopes.pop()
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        for name in _extract_target_names(node.target):
+            self._bind_name(name, None)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        for name in _extract_target_names(node.target):
+            self._bind_name(name, None)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                for name in _extract_target_names(item.optional_vars):
+                    self._bind_name(name, None)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                for name in _extract_target_names(item.optional_vars):
+                    self._bind_name(name, None)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type is not None:
+            self.visit(node.type)
+        if node.name:
+            self._bind_name(node.name, None)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        for target in node.targets:
+            for name in _extract_target_names(target):
+                self._bind_name(name, None)
+
+    def _visit_comprehension(self, generators: List[ast.comprehension], exprs: List[ast.expr]) -> None:
+        """Track comprehension loop targets in an isolated scope to avoid false positives."""
+        self._scopes.append({})
+        try:
+            for gen in generators:
+                self.visit(gen.iter)
+                for name in _extract_target_names(gen.target):
+                    self._bind_name(name, None)
+                for cond in gen.ifs:
+                    self.visit(cond)
+            for expr in exprs:
+                self.visit(expr)
+        finally:
+            self._scopes.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node.generators, [node.key, node.value])
 
     def add_finding(self, finding: Finding) -> None:
         """Add finding if not already reported on the same line to avoid duplicates."""
@@ -128,7 +384,7 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         """Inspect function calls for dangerous deserialization, exec, and insecure configs."""
-        func_name = _get_call_func_name(node)
+        func_name = self._resolve_call_func_name(node)
 
         # -------------------------------------------------------------------
         # 1. Insecure Model Loading & Deserialization
@@ -194,7 +450,12 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
                     )
 
             # TensorFlow / Keras load_model with safe_mode=False
-            elif func_name in {"keras.models.load_model", "tf.keras.models.load_model", "load_model"}:
+            elif func_name in {
+                "keras.models.load_model",
+                "tf.keras.models.load_model",
+                "tensorflow.keras.models.load_model",
+                "load_model",
+            }:
                 safe_mode_kw = _get_kwarg(node, "safe_mode")
                 if safe_mode_kw and _is_falsy_constant(safe_mode_kw.value):
                     self.add_finding(
@@ -218,7 +479,8 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
         # -------------------------------------------------------------------
         # 2. Unsafe Dynamic Code Execution (eval, exec, shell)
         # -------------------------------------------------------------------
-        if func_name in {"eval", "exec"}:
+        if func_name in {"eval", "exec", "builtins.eval", "builtins.exec"}:
+            exec_short = func_name.split(".")[-1]
             is_model_output = False
             # Check if an argument refers to a variable commonly holding LLM output
             if node.args:
@@ -230,21 +492,21 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
 
             sev = Severity.CRITICAL if is_model_output else Severity.HIGH
             desc = (
-                f"Direct execution of model-generated output via {func_name}()"
+                f"Direct execution of model-generated output via {exec_short}()"
                 if is_model_output
-                else f"Dynamic code execution via {func_name}()"
+                else f"Dynamic code execution via {exec_short}()"
             )
             self.add_finding(
                 Finding(
                     id="DS-SRC-005",
-                    name=f"Dangerous Dynamic Code Execution ({func_name})",
+                    name=f"Dangerous Dynamic Code Execution ({exec_short})",
                     severity=sev,
                     category="source_code",
                     file_path=self.file_path,
                     line_number=node.lineno,
                     evidence=f"{desc} at line {node.lineno}",
                     explanation=(
-                        f"Calling {func_name}() dynamically executes arbitrary Python code. In AI applications, "
+                        f"Calling {exec_short}() dynamically executes arbitrary Python code. In AI applications, "
                         "executing untrusted user input or un-sandboxed LLM completions leads to immediate Remote Code Execution."
                     ),
                     remediation=(
@@ -256,24 +518,31 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
             )
 
         # Shell command execution via os.system / os.popen / subprocess with shell=True
-        elif func_name in {"os.system", "os.popen"}:
-            if node.args and isinstance(node.args[0], (ast.JoinedStr, ast.BinOp, ast.Name, ast.Call)):
-                self.add_finding(
-                    Finding(
-                        id="DS-SRC-006",
-                        name=f"Insecure Shell Execution: {func_name}",
-                        severity=Severity.HIGH,
-                        category="source_code",
-                        file_path=self.file_path,
-                        line_number=node.lineno,
-                        evidence=f"Call to {func_name} with dynamic command argument",
-                        explanation=(
-                            f"{func_name}() with dynamic arguments exposes the host system to command injection."
-                        ),
-                        remediation="Use subprocess.run(['cmd', arg], shell=False) with parameterized arguments.",
-                        is_heuristic=False,
-                    )
+        elif func_name in {"os.system", "os.popen", "posix.system"}:
+            is_dynamic_arg = bool(
+                node.args and not (isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str))
+            )
+            evidence = (
+                f"Call to {func_name} with dynamic command argument"
+                if is_dynamic_arg
+                else f"Call to {func_name}"
+            )
+            self.add_finding(
+                Finding(
+                    id="DS-SRC-006",
+                    name=f"Insecure Shell Execution: {func_name}",
+                    severity=Severity.HIGH,
+                    category="source_code",
+                    file_path=self.file_path,
+                    line_number=node.lineno,
+                    evidence=evidence,
+                    explanation=(
+                        f"{func_name}() invokes a system shell and exposes the host to command injection risks."
+                    ),
+                    remediation="Use subprocess.run(['cmd', arg], shell=False) with parameterized arguments.",
+                    is_heuristic=False,
                 )
+            )
 
         elif func_name in {"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_output"}:
             shell_kw = _get_kwarg(node, "shell")
@@ -302,6 +571,7 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
             verify_kw = _get_kwarg(node, "verify")
             ssl_kw = _get_kwarg(node, "ssl")
             if (verify_kw and _is_falsy_constant(verify_kw.value)) or (ssl_kw and _is_falsy_constant(ssl_kw.value)):
+                display_name = func_name or _get_call_func_name(node)
                 self.add_finding(
                     Finding(
                         id="DS-SRC-008",
@@ -310,7 +580,7 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
                         category="source_code",
                         file_path=self.file_path,
                         line_number=node.lineno,
-                        evidence=f"Call to {func_name}() with SSL verification disabled",
+                        evidence=f"Call to {display_name}() with SSL verification disabled",
                         explanation=(
                             "Disabling SSL/TLS certificate validation (verify=False / ssl=False) enables Man-in-the-Middle "
                             "(MitM) attacks, allowing eavesdropping and tampering with AI API payloads and API keys."
@@ -322,65 +592,80 @@ class SourceCodeSecurityVisitor(ast.NodeVisitor):
 
         self.generic_visit(node)
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        """Inspect variable assignments for hardcoded secrets and prompt injection sinks."""
+    def _inspect_assignment_target(self, target: ast.AST, value: ast.AST, lineno: int) -> None:
+        """Inspect a single assignment target for hardcoded secrets and prompt injection sinks."""
+        if isinstance(target, ast.Name):
+            raw_name = target.id
+        elif isinstance(target, ast.Attribute):
+            raw_name = target.attr
+        else:
+            return
+
+        var_name = raw_name.lower()
+
         # 1. Hardcoded secrets check on variable assignment
         if self.config.source_code.check_hardcoded_secrets:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    var_name = target.id.lower()
-                    if var_name in SENSITIVE_VAR_NAMES and isinstance(node.value, ast.Constant):
-                        val_str = str(node.value.value)
-                        # Filter out placeholders or env var names like "YOUR_KEY"
-                        if len(val_str) >= 8 and not val_str.startswith("$"):
-                            evidence = redact_sensitive_value(val_str) if self.config.redact_secrets else val_str
-                            self.add_finding(
-                                Finding(
-                                    id="DS-SRC-004",
-                                    name="Hardcoded Secret in Variable Assignment",
-                                    severity=Severity.CRITICAL,
-                                    category="source_code",
-                                    file_path=self.file_path,
-                                    line_number=node.lineno,
-                                    evidence=f"{target.id} = '{evidence}'",
-                                    explanation=(
-                                        f"Hardcoded credential assigned to sensitive variable '{target.id}'. "
-                                        "Hardcoded secrets can be extracted from source repositories and build artifacts."
-                                    ),
-                                    remediation=(
-                                        "Retrieve credentials from environment variables using os.environ or a secrets manager."
-                                    ),
-                                    is_heuristic=False,
-                                )
-                            )
+            if var_name in SENSITIVE_VAR_NAMES and isinstance(value, ast.Constant) and isinstance(value.value, str):
+                val_str = value.value
+                # Filter out placeholders or env var names like "$OPENAI_API_KEY"
+                if len(val_str) >= 8 and not val_str.startswith("$"):
+                    evidence = redact_sensitive_value(val_str) if self.config.redact_secrets else val_str
+                    self.add_finding(
+                        Finding(
+                            id="DS-SRC-004",
+                            name="Hardcoded Secret in Variable Assignment",
+                            severity=Severity.CRITICAL,
+                            category="source_code",
+                            file_path=self.file_path,
+                            line_number=lineno,
+                            evidence=f"{raw_name} = '{evidence}'",
+                            explanation=(
+                                f"Hardcoded credential assigned to sensitive variable '{raw_name}'. "
+                                "Hardcoded secrets can be extracted from source repositories and build artifacts."
+                            ),
+                            remediation=(
+                                "Retrieve credentials from environment variables using os.environ or a secrets manager."
+                            ),
+                            is_heuristic=False,
+                        )
+                    )
 
         # 2. Prompt injection sink check (f-string in system prompts)
         if self.config.source_code.check_prompt_injection_sinks:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    var_name = target.id.lower()
-                    if any(term in var_name for term in ["system_prompt", "sys_prompt", "prompt_template"]):
-                        if isinstance(node.value, ast.JoinedStr):
-                            self.add_finding(
-                                Finding(
-                                    id="DS-SRC-007",
-                                    name="Potential Prompt Injection Sink in System Prompt",
-                                    severity=Severity.MEDIUM,
-                                    category="source_code",
-                                    file_path=self.file_path,
-                                    line_number=node.lineno,
-                                    evidence=f"Dynamic string formatting in '{target.id}'",
-                                    explanation=(
-                                        f"System prompt '{target.id}' interpolates dynamic variables directly. "
-                                        "If untrusted user input is placed into the system prompt instruction without "
-                                        "delimiters or guardrails, attackers can override instructions."
-                                    ),
-                                    remediation=(
-                                        "Separate system instructions from user inputs using message roles "
-                                        "({'role': 'system'}, {'role': 'user'}) or apply strict input validation."
-                                    ),
-                                    is_heuristic=True,
-                                )
-                            )
+            if any(term in var_name for term in ["system_prompt", "sys_prompt", "prompt_template"]):
+                if isinstance(value, ast.JoinedStr):
+                    self.add_finding(
+                        Finding(
+                            id="DS-SRC-007",
+                            name="Potential Prompt Injection Sink in System Prompt",
+                            severity=Severity.MEDIUM,
+                            category="source_code",
+                            file_path=self.file_path,
+                            line_number=lineno,
+                            evidence=f"Dynamic string formatting in '{raw_name}'",
+                            explanation=(
+                                f"System prompt '{raw_name}' interpolates dynamic variables directly. "
+                                "If untrusted user input is placed into the system prompt instruction without "
+                                "delimiters or guardrails, attackers can override instructions."
+                            ),
+                            remediation=(
+                                "Separate system instructions from user inputs using message roles "
+                                "({'role': 'system'}, {'role': 'user'}) or apply strict input validation."
+                            ),
+                            is_heuristic=True,
+                        )
+                    )
 
+    def visit_Assign(self, node: ast.Assign) -> None:
+        """Inspect variable assignments for hardcoded secrets, prompt sinks, and alias bindings."""
         self.generic_visit(node)
+        for target in node.targets:
+            self._inspect_assignment_target(target, node.value, node.lineno)
+            self._update_binding_from_value(target, node.value)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        """Inspect type-annotated assignments for hardcoded secrets, prompt sinks, and alias bindings."""
+        self.generic_visit(node)
+        if node.value is not None:
+            self._inspect_assignment_target(node.target, node.value, node.lineno)
+            self._update_binding_from_value(node.target, node.value)

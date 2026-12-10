@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pickletools
+import re
 import struct
 from typing import Any, Dict, List, Optional, Set, Tuple
 import zipfile
@@ -102,6 +103,35 @@ BINARY_SIGNATURES = [
 
 HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
 
+_SAFE_LAMBDA_FUNCTION_RE = re.compile(
+    r"^(?:(?:tf|tensorflow|keras|tf_keras|numpy|np)\.(?:math|nn|ops|linalg|keras\.ops|keras\.backend)\.[A-Za-z0-9_.]+|relu|gelu|silu|swish|sigmoid|tanh|softmax|abs|mean|sum|sqrt|square|exp|log)$"
+)
+_DANGEROUS_LAMBDA_EXPR_RE = re.compile(
+    r"(?:os\.system|subprocess|__import__|\beval\s*\(|\bexec\s*\(|\bcompile\s*\(|\bopen\s*\(|\bpopen\b|\bbuiltins\b|\bposix\b|\bgetattr\s*\(|\bmarshal\b|\bctypes\b|\bcodecs\b|\bpickle\b)",
+    re.IGNORECASE,
+)
+_KERAS_JSON_START_RE = re.compile(rb'\{\s*"class_name"\s*:')
+
+
+def incomplete_scan_finding(file_path: Path, reason: str, evidence: str) -> Finding:
+    """Create a standardized DS-MOD-007 finding when a model scan hits a resource limit."""
+    return Finding(
+        id="DS-MOD-007",
+        name="Incomplete Model Inspection (Resource Limit Reached)",
+        severity=Severity.MEDIUM,
+        category="model",
+        file_path=str(file_path),
+        evidence=evidence,
+        explanation=(
+            f"Static model inspection stopped before covering the entire artifact ({reason}). "
+            "Uninspected data beyond the processing limit cannot be verified as safe."
+        ),
+        remediation=(
+            "Inspect this model in an isolated sandbox or raise the applicable inspection limit."
+        ),
+        is_heuristic=True,
+    )
+
 
 def check_executable_masquerading(file_bytes: bytes, file_path: Path) -> Optional[Finding]:
     """Check if file starts with native executable magic bytes."""
@@ -176,17 +206,25 @@ def inspect_pickle_stream(
     memo: Dict[int, Any] = {}
     seen_dangerous: Set[str] = set()
     opcode_count = 0
+    limit_reason: Optional[str] = None
+    limit_evidence: str = ""
 
     def _push(value: Any) -> None:
+        nonlocal limit_reason, limit_evidence
         stack.append(value)
         if len(stack) > _MAX_SYMBOLIC_STACK:
             stack.pop(0)
+            if limit_reason is None:
+                limit_reason = f"symbolic stack depth exceeded {_MAX_SYMBOLIC_STACK}"
+                limit_evidence = f"Symbolic stack bound ({_MAX_SYMBOLIC_STACK}) reached"
 
     try:
         gen = pickletools.genops(data)
         for op, arg, pos in gen:
             opcode_count += 1
             if opcode_count > max_opcodes:
+                limit_reason = f"pickle opcode count exceeded limit ({max_opcodes})"
+                limit_evidence = f"Stopped after {max_opcodes} opcodes at byte offset {pos}"
                 break
 
             op_name = op.name
@@ -217,12 +255,20 @@ def inspect_pickle_stream(
 
             # 3. Memoization opcodes (store peeks top-of-stack; get pushes stored value)
             elif op_name == "MEMOIZE":
-                if stack and len(memo) < _MAX_MEMO_ENTRIES:
-                    memo[len(memo)] = stack[-1]
+                if stack:
+                    if len(memo) < _MAX_MEMO_ENTRIES:
+                        memo[len(memo)] = stack[-1]
+                    elif limit_reason is None:
+                        limit_reason = f"pickle memo table exceeded {_MAX_MEMO_ENTRIES} entries"
+                        limit_evidence = f"Memo capacity ({_MAX_MEMO_ENTRIES}) reached at byte offset {pos}"
 
             elif op_name in {"PUT", "BINPUT", "LONG_BINPUT"}:
-                if stack and isinstance(arg, int) and (arg in memo or len(memo) < _MAX_MEMO_ENTRIES):
-                    memo[arg] = stack[-1]
+                if stack and isinstance(arg, int):
+                    if arg in memo or len(memo) < _MAX_MEMO_ENTRIES:
+                        memo[arg] = stack[-1]
+                    elif limit_reason is None:
+                        limit_reason = f"pickle memo table exceeded {_MAX_MEMO_ENTRIES} entries"
+                        limit_evidence = f"Memo capacity ({_MAX_MEMO_ENTRIES}) reached at byte offset {pos}"
 
             elif op_name in {"GET", "BINGET", "LONG_BINGET"}:
                 val = memo.get(arg, _PICKLE_UNKNOWN) if isinstance(arg, int) else _PICKLE_UNKNOWN
@@ -283,6 +329,9 @@ def inspect_pickle_stream(
                 is_heuristic=False,
             )
         )
+
+    if limit_reason is not None:
+        findings.append(incomplete_scan_finding(file_path, limit_reason, limit_evidence))
 
     # If file is a raw pickle artifact and no critical finding was produced, report legacy format advisory
     if not is_archive_member and not any(f.id == "DS-MOD-001" for f in findings):
@@ -373,12 +422,35 @@ def inspect_pytorch_model(path: Path) -> List[Finding]:
                     # Zip container but no pickle metadata
                     return findings
 
+                if len(pickle_members) > 5:
+                    findings.append(
+                        incomplete_scan_finding(
+                            path,
+                            f"PyTorch archive contains {len(pickle_members)} pickle members (inspection capped at 5)",
+                            f"Archive has {len(pickle_members)} pickle entries; only first 5 inspected",
+                        )
+                    )
+
+                max_member_bytes = 10 * 1024 * 1024
                 for pkl_name in pickle_members[:5]:  # Bound member check
                     with zf.open(pkl_name, "r") as pkl_file:
-                        pkl_bytes = pkl_file.read(10 * 1024 * 1024)  # Read up to 10MB of metadata
+                        pkl_bytes = pkl_file.read(max_member_bytes + 1)
+                        truncated_member = len(pkl_bytes) > max_member_bytes
                         findings.extend(
-                            inspect_pickle_stream(pkl_bytes, path, is_archive_member=True)
+                            inspect_pickle_stream(
+                                pkl_bytes[:max_member_bytes],
+                                path,
+                                is_archive_member=True,
+                            )
                         )
+                        if truncated_member:
+                            findings.append(
+                                incomplete_scan_finding(
+                                    path,
+                                    f"archive member '{pkl_name}' exceeded {max_member_bytes // (1024 * 1024)} MB",
+                                    f"Member '{pkl_name}' truncated at {max_member_bytes} bytes",
+                                )
+                            )
 
                 # Format advisory for PyTorch pickle container
                 if not any(f.id == "DS-MOD-001" for f in findings):
@@ -399,9 +471,21 @@ def inspect_pytorch_model(path: Path) -> List[Finding]:
                     )
         else:
             # Legacy raw pickle PyTorch model
+            max_raw_bytes = 10 * 1024 * 1024
             with open(path, "rb") as f:
-                raw_bytes = f.read(10 * 1024 * 1024)
-            findings.extend(inspect_pickle_stream(raw_bytes, path, is_archive_member=False))
+                raw_bytes = f.read(max_raw_bytes + 1)
+            truncated_raw = len(raw_bytes) > max_raw_bytes
+            findings.extend(
+                inspect_pickle_stream(raw_bytes[:max_raw_bytes], path, is_archive_member=False)
+            )
+            if truncated_raw:
+                findings.append(
+                    incomplete_scan_finding(
+                        path,
+                        f"raw pickle model exceeded {max_raw_bytes // (1024 * 1024)} MB limit",
+                        f"Read capped at {max_raw_bytes} bytes",
+                    )
+                )
 
     except zipfile.BadZipFile as err:
         findings.append(
@@ -548,7 +632,7 @@ def inspect_safetensors_file(path: Path) -> List[Finding]:
     return findings
 
 
-def inspect_keras_model(path: Path) -> List[Finding]:
+def inspect_keras_model(path: Path, max_bytes: int = 100 * 1024 * 1024) -> List[Finding]:
     """Inspect Keras .keras zip archive and .h5 files statically without loading them."""
     findings: List[Finding] = []
     suffix = path.suffix.lower()
@@ -575,7 +659,7 @@ def inspect_keras_model(path: Path) -> List[Finding]:
                 if "config.json" in namelist:
                     with zf.open("config.json", "r") as cfg_file:
                         config_data = json.loads(cfg_file.read().decode("utf-8", errors="replace"))
-                        _inspect_keras_config(config_data, path, findings)
+                        _inspect_keras_config(config_data, path, findings, source_label="config.json")
         except Exception as e:
             findings.append(
                 Finding(
@@ -608,6 +692,8 @@ def inspect_keras_model(path: Path) -> List[Finding]:
                         is_heuristic=False,
                     )
                 )
+            else:
+                _extract_and_inspect_h5_configs(path, findings, max_bytes=max_bytes)
         except Exception as e:
             findings.append(
                 Finding(
@@ -625,47 +711,164 @@ def inspect_keras_model(path: Path) -> List[Finding]:
     return findings
 
 
-def _inspect_keras_config(config: Any, file_path: Path, findings: List[Finding]) -> None:
-    """Recursively search Keras config for Lambda layers containing serialized Python bytecode."""
+def _is_suspicious_lambda_config(layer_cfg: Any) -> Tuple[bool, str]:
+    """Distinguish potentially unsafe Keras Lambda layer configs from benign tensor ops."""
+    if not isinstance(layer_cfg, dict):
+        return False, ""
+
+    func = layer_cfg.get("function")
+    func_type = str(layer_cfg.get("function_type", "")).strip().lower()
+    module_val = layer_cfg.get("module")
+    args_val = layer_cfg.get("arguments")
+
+    # Check module or arguments for dangerous execution references
+    for extra in (module_val, args_val):
+        if extra is not None:
+            serialized = json.dumps(extra) if not isinstance(extra, str) else extra
+            if _DANGEROUS_LAMBDA_EXPR_RE.search(serialized):
+                return True, f"Lambda layer references potentially dangerous execution expression ({serialized[:80]})"
+
+    if func is None and not func_type:
+        return False, ""
+
+    if func_type in {"lambda", "bytecode", "marshal", "raw"}:
+        return True, f"Lambda layer contains serialized '{func_type}' function configuration"
+
+    candidate_str: Optional[str] = None
+    if isinstance(func, str):
+        candidate_str = func.strip()
+    elif isinstance(func, (list, tuple)) and func and isinstance(func[0], str):
+        candidate_str = func[0].strip()
+        if not _SAFE_LAMBDA_FUNCTION_RE.match(candidate_str):
+            return True, "Lambda layer contains serialized Python bytecode tuple"
+
+    if candidate_str:
+        if _DANGEROUS_LAMBDA_EXPR_RE.search(candidate_str):
+            return True, f"Lambda layer contains suspicious expression ({candidate_str[:80]})"
+        if not _SAFE_LAMBDA_FUNCTION_RE.match(candidate_str) and (
+            len(candidate_str) >= 16 or any(ch in candidate_str for ch in ("(", ")", ";", "=", "lambda "))
+        ):
+            return True, "Lambda layer contains custom serialized function payload"
+
+    return False, ""
+
+
+def _extract_and_inspect_h5_configs(
+    path: Path,
+    findings: List[Finding],
+    max_bytes: int = 100 * 1024 * 1024,
+) -> None:
+    """Stream HDF5 file in bounded chunks to locate and inspect embedded Keras JSON configs."""
+    chunk_size = 1024 * 1024
+    overlap = 256 * 1024
+    decoder = json.JSONDecoder()
+    seen_markers: Set[str] = set()
+    bytes_read = 0
+    tail = b""
+
+    with open(path, "rb") as f:
+        while bytes_read < max_bytes:
+            to_read = min(chunk_size, max_bytes - bytes_read)
+            chunk = f.read(to_read)
+            if not chunk:
+                break
+            bytes_read += len(chunk)
+            window = tail + chunk
+
+            for match in _KERAS_JSON_START_RE.finditer(window):
+                start = match.start()
+                snippet = window[start : start + 256 * 1024].decode("utf-8", errors="replace")
+                try:
+                    parsed, _ = decoder.raw_decode(snippet)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    _inspect_keras_config(
+                        parsed,
+                        path,
+                        findings,
+                        source_label="HDF5 metadata",
+                        seen_markers=seen_markers,
+                    )
+
+            tail = window[-overlap:] if len(window) > overlap else window
+
+        if bytes_read >= max_bytes and f.read(1):
+            findings.append(
+                incomplete_scan_finding(
+                    path,
+                    f"HDF5 inspection capped at {max_bytes} bytes",
+                    f"Stopped HDF5 metadata scan after {bytes_read} bytes",
+                )
+            )
+
+
+def _inspect_keras_config(
+    config: Any,
+    file_path: Path,
+    findings: List[Finding],
+    source_label: str = "config.json",
+    seen_markers: Optional[Set[str]] = None,
+) -> None:
+    """Recursively search Keras config for potentially unsafe Lambda layers."""
+    if seen_markers is None:
+        seen_markers = set()
+
     if isinstance(config, dict):
         class_name = config.get("class_name")
         if class_name == "Lambda":
             layer_cfg = config.get("config", {})
-            has_bytecode = (
-                "function" in layer_cfg
-                or "function_type" in layer_cfg
-                or isinstance(layer_cfg.get("function"), str)
-            )
-            findings.append(
-                Finding(
-                    id="DS-MOD-004",
-                    name="Insecure Keras Lambda Bytecode Layer",
-                    severity=Severity.HIGH,
-                    category="model",
-                    file_path=str(file_path),
-                    evidence="Lambda layer with custom serialized function in config.json",
-                    explanation=(
-                        "Keras model configuration contains a Lambda layer with serialized Python functions. "
-                        "Loading untrusted models with Lambda layers executes embedded custom code during reconstruction."
-                    ),
-                    remediation="Refactor Lambda layers into standard Keras layers or use safe_mode=True.",
-                    is_heuristic=True,
-                )
-            )
+            suspicious, detail = _is_suspicious_lambda_config(layer_cfg)
+            if suspicious:
+                dedup_key = json.dumps(layer_cfg, sort_keys=True, default=str)
+                if dedup_key not in seen_markers:
+                    seen_markers.add(dedup_key)
+                    findings.append(
+                        Finding(
+                            id="DS-MOD-004",
+                            name="Insecure Keras Lambda Bytecode Layer",
+                            severity=Severity.HIGH,
+                            category="model",
+                            file_path=str(file_path),
+                            evidence=f"{detail} in {source_label}",
+                            explanation=(
+                                "Keras model configuration contains a potentially unsafe Lambda layer indicator "
+                                "(heuristic detection, not confirmed malicious execution). Loading untrusted models "
+                                "with Lambda layers can execute embedded Python bytecode or custom functions."
+                            ),
+                            remediation="Refactor Lambda layers into standard Keras layers or load with safe_mode=True.",
+                            is_heuristic=True,
+                        )
+                    )
             return
 
         for val in config.values():
-            _inspect_keras_config(val, file_path, findings)
+            _inspect_keras_config(val, file_path, findings, source_label=source_label, seen_markers=seen_markers)
     elif isinstance(config, list):
         for item in config:
-            _inspect_keras_config(item, file_path, findings)
+            _inspect_keras_config(item, file_path, findings, source_label=source_label, seen_markers=seen_markers)
 
 
-def inspect_onnx_model(path: Path) -> List[Finding]:
-    """Safely inspect ONNX model file for masquerading, malformed structure, and path traversal."""
+def inspect_onnx_model(path: Path, max_bytes: int = 512 * 1024 * 1024) -> List[Finding]:
+    """Safely stream-inspect ONNX model file for masquerading, malformed headers, and path traversal."""
     findings: List[Finding] = []
 
     try:
+        file_size = path.stat().st_size
+        if file_size == 0:
+            return [
+                Finding(
+                    id="DS-MOD-005",
+                    name="Empty or Truncated ONNX Model",
+                    severity=Severity.MEDIUM,
+                    category="model",
+                    file_path=str(path),
+                    explanation="ONNX model file is 0 bytes and cannot contain a valid ModelProto graph.",
+                    remediation="Re-export or verify ONNX model file integrity.",
+                    is_heuristic=False,
+                )
+            ]
+
         with open(path, "rb") as f:
             header_bytes = f.read(1024)
 
@@ -674,36 +877,72 @@ def inspect_onnx_model(path: Path) -> List[Finding]:
         if masquerade:
             return [masquerade]
 
-        # 2. Bounded scan of initial chunk for external tensor path traversal patterns
-        # In ONNX external tensor metadata, external file paths are serialized as length-delimited strings
-        file_size = path.stat().st_size
-        read_size = min(file_size, 5 * 1024 * 1024)  # Inspect first 5MB for metadata
-        with open(path, "rb") as f:
-            sample_bytes = f.read(read_size)
-
-        # Path traversal check in external data references
-        if b"../" in sample_bytes or b"..\\" in sample_bytes:
-            # Locate snippet
-            idx = sample_bytes.find(b"../")
-            if idx == -1:
-                idx = sample_bytes.find(b"..\\")
-            snippet = sample_bytes[max(0, idx - 10) : min(len(sample_bytes), idx + 30)]
-            findings.append(
+        # Basic protobuf wire-type check on initial tag byte (wire types 6 & 7 and tag 0 are invalid)
+        first_byte = header_bytes[0]
+        if first_byte == 0 or (first_byte & 0x07) in {6, 7}:
+            return [
                 Finding(
-                    id="DS-MOD-006",
-                    name="Suspicious External Path Reference (Path Traversal in Model)",
-                    severity=Severity.HIGH,
+                    id="DS-MOD-005",
+                    name="Malformed ONNX Protobuf Header",
+                    severity=Severity.MEDIUM,
                     category="model",
                     file_path=str(path),
-                    evidence=f"Detected traversal sequence: {repr(snippet)}",
-                    explanation=(
-                        "Model contains external data path references attempting directory traversal ('../'). "
-                        "When loaded, the model could access or overwrite arbitrary files outside the model directory."
-                    ),
-                    remediation="Store external tensor data within the same directory as the ONNX model without parent path references.",
+                    evidence=f"Invalid initial protobuf tag byte: 0x{first_byte:02x}",
+                    explanation="ONNX file does not begin with a valid Protocol Buffers field tag.",
+                    remediation="Verify the file is an uncorrupted ONNX ModelProto artifact.",
                     is_heuristic=False,
                 )
-            )
+            ]
+
+        # 2. Bounded-memory streaming scan across the entire ONNX file for external path traversal
+        chunk_size = 1024 * 1024
+        overlap = 64
+        bytes_read = 0
+        tail = b""
+        found_traversal = False
+
+        with open(path, "rb") as f:
+            while bytes_read < max_bytes:
+                to_read = min(chunk_size, max_bytes - bytes_read)
+                chunk = f.read(to_read)
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                window = tail + chunk
+
+                if not found_traversal and (b"../" in window or b"..\\" in window):
+                    idx = window.find(b"../")
+                    if idx == -1:
+                        idx = window.find(b"..\\")
+                    snippet = window[max(0, idx - 10) : min(len(window), idx + 30)]
+                    findings.append(
+                        Finding(
+                            id="DS-MOD-006",
+                            name="Suspicious External Path Reference (Path Traversal in Model)",
+                            severity=Severity.HIGH,
+                            category="model",
+                            file_path=str(path),
+                            evidence=f"Detected traversal sequence: {repr(snippet)}",
+                            explanation=(
+                                "Model contains external data path references attempting directory traversal ('../'). "
+                                "When loaded, the model could access or overwrite arbitrary files outside the model directory."
+                            ),
+                            remediation="Store external tensor data within the same directory as the ONNX model without parent path references.",
+                            is_heuristic=False,
+                        )
+                    )
+                    found_traversal = True
+
+                tail = window[-overlap:] if len(window) > overlap else window
+
+            if bytes_read >= max_bytes and f.read(1):
+                findings.append(
+                    incomplete_scan_finding(
+                        path,
+                        f"ONNX streaming inspection capped at {max_bytes} bytes",
+                        f"Stopped ONNX scan after {bytes_read} bytes of {file_size} total bytes",
+                    )
+                )
 
     except Exception as e:
         findings.append(

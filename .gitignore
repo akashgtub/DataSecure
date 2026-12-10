@@ -24,7 +24,8 @@ ENV/
 reports/
 *.json
 *.html
-!tests/**
+!tests/**/*.json
+!tests/**/*.html
 
 # IDEs
 .idea/

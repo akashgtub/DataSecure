@@ -11,6 +11,11 @@ from typer.testing import CliRunner
 from datasecure.cli.main import app
 from datasecure.configuration.config import DataSecureConfig
 from datasecure.core.models import Severity
+from datasecure.scanners.model.inspectors import (
+    inspect_keras_model,
+    inspect_onnx_model,
+    inspect_pickle_stream,
+)
 from datasecure.scanners.model.scanner import ModelScanner
 
 runner = CliRunner()
@@ -428,4 +433,154 @@ def test_cli_scan_model_option(temp_dir):
     assert result.exit_code == 1
     assert "Dangerous Executable Global in Model" in result.stdout
     assert "os.system" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Stage 4 Regression Tests: H5 Lambda, Streaming ONNX, & Opcode Limits
+# ---------------------------------------------------------------------------
+
+def test_h5_suspicious_lambda_layer_detected(model_scanner, temp_dir, default_config):
+    h5_file = temp_dir / "suspicious_lambda.h5"
+    model_cfg = {
+        "class_name": "Sequential",
+        "config": {
+            "layers": [
+                {"class_name": "Dense", "config": {"units": 8}},
+                {
+                    "class_name": "Lambda",
+                    "config": {
+                        "function": "4wEAAAAAAAAAAQAAAAIAAABTAAAAcw4AAAB0AHwAiAACfABkAQCDAVMAKQFO",
+                        "function_type": "lambda",
+                    },
+                },
+            ]
+        },
+    }
+    payload = b"\x89HDF\r\n\x1a\n" + b"\x00" * 64 + b"model_config\x00" + json.dumps(model_cfg).encode("utf-8") + b"\x00" * 32
+    h5_file.write_bytes(payload)
+
+    findings = model_scanner.scan(h5_file, default_config)
+    lambda_findings = [f for f in findings if f.id == "DS-MOD-004"]
+    assert len(lambda_findings) == 1
+    assert lambda_findings[0].severity == Severity.HIGH
+    assert lambda_findings[0].is_heuristic is True
+    assert "not confirmed malicious" in lambda_findings[0].explanation
+
+
+def test_h5_benign_lambda_layer_no_false_positive(model_scanner, temp_dir, default_config):
+    h5_file = temp_dir / "benign_lambda.h5"
+    model_cfg = {
+        "class_name": "Sequential",
+        "config": {
+            "layers": [
+                {
+                    "class_name": "Lambda",
+                    "config": {
+                        "function": "tf.math.abs",
+                        "function_type": "function",
+                    },
+                },
+                {
+                    "class_name": "Lambda",
+                    "config": {
+                        "function": "keras.ops.relu",
+                        "function_type": "builtin",
+                    },
+                },
+            ]
+        },
+    }
+    payload = b"\x89HDF\r\n\x1a\n" + b"\x00" * 32 + json.dumps(model_cfg).encode("utf-8")
+    h5_file.write_bytes(payload)
+
+    findings = model_scanner.scan(h5_file, default_config)
+    assert findings == []
+
+
+def test_h5_resource_limit_reports_incomplete(temp_dir):
+    h5_file = temp_dir / "large.h5"
+    h5_file.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 4096)
+
+    findings = inspect_keras_model(h5_file, max_bytes=512)
+    assert any(f.id == "DS-MOD-007" and f.severity == Severity.MEDIUM for f in findings)
+
+
+def test_onnx_path_traversal_beyond_5mb(model_scanner, temp_dir, default_config):
+    onnx_file = temp_dir / "large_traversal.onnx"
+    # Place external tensor path traversal past the legacy 5 MB cutoff (at ~6 MB)
+    header = b"\x08\x07\x12\x05model"
+    padding = b"\x00" * (6 * 1024 * 1024)
+    trailer = b"\x1a\x18../../secrets/payload.bin"
+    onnx_file.write_bytes(header + padding + trailer)
+
+    findings = model_scanner.scan(onnx_file, default_config)
+    traversal = [f for f in findings if f.id == "DS-MOD-006"]
+    assert len(traversal) == 1
+    assert traversal[0].severity == Severity.HIGH
+    assert "../../secrets" in traversal[0].evidence
+
+
+def test_onnx_malformed_and_resource_limited_scans(model_scanner, temp_dir, default_config):
+    empty_onnx = temp_dir / "empty.onnx"
+    empty_onnx.write_bytes(b"")
+    empty_findings = model_scanner.scan(empty_onnx, default_config)
+    assert len(empty_findings) == 1
+    assert empty_findings[0].id == "DS-MOD-005"
+    assert empty_findings[0].severity == Severity.MEDIUM
+
+    bad_tag_onnx = temp_dir / "bad_tag.onnx"
+    bad_tag_onnx.write_bytes(b"\x0e\x01\x02\x03")  # wire type 6 is invalid in protobuf
+    bad_findings = model_scanner.scan(bad_tag_onnx, default_config)
+    assert len(bad_findings) == 1
+    assert bad_findings[0].id == "DS-MOD-005"
+
+    capped_onnx = temp_dir / "capped.onnx"
+    capped_onnx.write_bytes(b"\x08\x07" + b"\x00" * 4096)
+    limit_findings = inspect_onnx_model(capped_onnx, max_bytes=1024)
+    assert len(limit_findings) == 1
+    assert limit_findings[0].id == "DS-MOD-007"
+    assert limit_findings[0].severity == Severity.MEDIUM
+
+
+def test_pickle_opcode_limit_reports_incomplete_and_hides_nothing_cleanly(temp_dir):
+    # 100 harmless NONE+POP opcodes followed by os.system at opcode ~201
+    marker = temp_dir / "never_executed.txt"
+    padding_ops = b"N0" * 100
+    evil_tail = b"cos\nsystem\n(S'touch " + str(marker).encode("ascii") + b"'\ntR."
+    payload = b"\x80\x02" + padding_ops + evil_tail
+    pkl_path = temp_dir / "padded_evil.pkl"
+    pkl_path.write_bytes(payload)
+
+    # Archive member: previously returned [] when limit hit; must now return DS-MOD-007!
+    findings_archive = inspect_pickle_stream(payload, pkl_path, is_archive_member=True, max_opcodes=50)
+    assert any(f.id == "DS-MOD-007" and f.severity == Severity.MEDIUM for f in findings_archive)
+    assert not marker.exists()
+
+    # Raw pickle: must return DS-MOD-007 plus DS-MOD-002 (never silently clean)
+    findings_raw = inspect_pickle_stream(payload, pkl_path, is_archive_member=False, max_opcodes=50)
+    ids = {f.id for f in findings_raw}
+    assert "DS-MOD-007" in ids
+    assert "DS-MOD-002" in ids
+    assert not marker.exists()
+
+
+def test_pickle_default_opcode_limit_exceeded_via_scanner(model_scanner, temp_dir, default_config):
+    # Exceed default 150,000 opcode limit using >150,000 NONE+POP pairs (~300 KB)
+    payload = b"\x80\x02" + (b"N0" * 80000) + b"N."
+    pkl_path = temp_dir / "many_opcodes.pkl"
+    pkl_path.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_path, default_config)
+    assert any(f.id == "DS-MOD-007" and f.severity == Severity.MEDIUM for f in findings)
+
+
+def test_pytorch_archive_member_limit_reports_incomplete(model_scanner, temp_dir, default_config):
+    pt_file = temp_dir / "many_pickles.pt"
+    safe_pkl = b"\x80\x02ctorch._utils\n_rebuild_tensor_v2\nq\x00."
+    with zipfile.ZipFile(pt_file, "w") as zf:
+        for idx in range(7):
+            zf.writestr(f"archive/part_{idx}.pkl", safe_pkl)
+
+    findings = model_scanner.scan(pt_file, default_config)
+    assert any(f.id == "DS-MOD-007" and f.severity == Severity.MEDIUM for f in findings)
 

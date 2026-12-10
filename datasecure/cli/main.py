@@ -5,7 +5,7 @@ from typing import Optional
 import typer
 
 from datasecure import __version__
-from datasecure.cli.formatters import format_finding, print_banner, print_summary
+from datasecure.cli.formatters import format_finding, format_summary, print_banner, print_summary
 from datasecure.configuration.loader import load_config
 from datasecure.core.engine import ScanEngine
 from datasecure.core.exceptions import DataSecureError
@@ -127,11 +127,8 @@ def scan(
     elif output is not None:
         out_path = Path(output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [format_finding(f) + "\n" + "-" * 40 for f in findings]
-        lines.append(
-            f"Target: {result.project_path} | Scanned: {result.summary.scanned_targets} | "
-            f"Findings: {result.summary.total_findings}"
-        )
+        lines = [format_finding(f, use_color=False) + "\n" + "-" * 40 for f in findings]
+        lines.append(format_summary(result, use_color=False))
         out_path.write_text("\n".join(lines), encoding="utf-8")
         if not quiet:
             typer.echo(f"[*] Console report written to: {output}")

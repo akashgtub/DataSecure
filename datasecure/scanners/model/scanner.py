@@ -9,6 +9,7 @@ from datasecure.core.models import Finding, Severity
 from datasecure.scanners.base import BaseScanner
 from datasecure.scanners.model.inspectors import (
     check_executable_masquerading,
+    incomplete_scan_finding,
     inspect_keras_model,
     inspect_onnx_model,
     inspect_pickle_stream,
@@ -118,9 +119,7 @@ class ModelScanner(BaseScanner):
             if not config.model.check_pickle_safety:
                 return []
             try:
-                with open(path, "rb") as f:
-                    raw_data = f.read(50 * 1024 * 1024)
-                return inspect_pickle_stream(raw_data, path, is_archive_member=False)
+                return self._scan_bounded_pickle(path)
             except Exception as e:
                 return [
                     Finding(
@@ -146,9 +145,7 @@ class ModelScanner(BaseScanner):
                 if not config.model.check_pickle_safety:
                     return []
                 try:
-                    with open(path, "rb") as f:
-                        raw_data = f.read(50 * 1024 * 1024)
-                    return inspect_pickle_stream(raw_data, path, is_archive_member=False)
+                    return self._scan_bounded_pickle(path)
                 except Exception:
                     return []
 
@@ -156,4 +153,20 @@ class ModelScanner(BaseScanner):
             return []
 
         return []
+
+    def _scan_bounded_pickle(self, path: Path, max_bytes: int = 50 * 1024 * 1024) -> List[Finding]:
+        """Inspect a raw pickle artifact up to max_bytes and report DS-MOD-007 if truncated."""
+        with open(path, "rb") as f:
+            raw_data = f.read(max_bytes + 1)
+        truncated = len(raw_data) > max_bytes
+        findings = inspect_pickle_stream(raw_data[:max_bytes], path, is_archive_member=False)
+        if truncated:
+            findings.append(
+                incomplete_scan_finding(
+                    path,
+                    f"pickle file exceeded {max_bytes // (1024 * 1024)} MB inspection buffer",
+                    f"Read capped at {max_bytes} bytes",
+                )
+            )
+        return findings
 

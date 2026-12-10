@@ -37,44 +37,69 @@ def print_banner() -> None:
     print(banner)
 
 
-def format_finding(finding: Finding) -> str:
-    """Format a single finding for console display."""
-    sev_color = SEVERITY_COLORS.get(finding.severity, "")
-    badge = f"{sev_color}[{finding.severity.value}]{RESET}"
-    heuristic_tag = f" {YELLOW}(HEURISTIC){RESET}" if finding.is_heuristic else ""
+def format_finding(finding: Finding, use_color: bool = True) -> str:
+    """Format a single finding for console or plain-text display."""
+    reset = RESET if use_color else ""
+    bold = BOLD if use_color else ""
+    yellow = YELLOW if use_color else ""
+    cyan = CYAN if use_color else ""
+    green = GREEN if use_color else ""
+    gray = GRAY if use_color else ""
+    sev_color = SEVERITY_COLORS.get(finding.severity, "") if use_color else ""
+
+    badge = f"{sev_color}[{finding.severity.value}]{reset}"
+    heuristic_tag = f" {yellow}(HEURISTIC){reset}" if finding.is_heuristic else ""
     loc = f"{finding.file_path}"
     if finding.line_number is not None:
         loc += f":{finding.line_number}"
 
     lines = [
-        f"{badge} {BOLD}{finding.name}{RESET}{heuristic_tag} [{GRAY}{finding.id}{RESET}]",
-        f"  Location:    {CYAN}{loc}{RESET}",
+        f"{badge} {bold}{finding.name}{reset}{heuristic_tag} [{gray}{finding.id}{reset}]",
+        f"  Location:    {cyan}{loc}{reset}",
         f"  Category:    {finding.category}",
         f"  Explanation: {finding.explanation}",
     ]
     if finding.evidence:
-        lines.append(f"  Evidence:    {GRAY}{finding.evidence}{RESET}")
-    lines.append(f"  Remediation: {GREEN}{finding.remediation}{RESET}")
+        lines.append(f"  Evidence:    {gray}{finding.evidence}{reset}")
+    lines.append(f"  Remediation: {green}{finding.remediation}{reset}")
+    return "\n".join(lines)
+
+
+def format_summary(result: ScanResult, use_color: bool = True) -> str:
+    """Format scan summary including full severity breakdown."""
+    s = result.summary
+    reset = RESET if use_color else ""
+    bold = BOLD if use_color else ""
+    magenta = MAGENTA if use_color else ""
+    red = RED if use_color else ""
+    yellow = YELLOW if use_color else ""
+    blue = BLUE if use_color else ""
+    cyan = CYAN if use_color else ""
+
+    lines = [
+        "",
+        "=" * 60,
+        f"{bold}SCAN SUMMARY{reset}",
+        "=" * 60,
+        f"Target:             {result.project_path}",
+        f"Scanned files:      {s.scanned_targets}",
+        f"Duration:           {s.scan_duration_seconds:.2f}s",
+        "-" * 60,
+        (
+            f"Findings ({s.total_findings}): "
+            f"{magenta}{s.critical_count} Critical{reset} | "
+            f"{red}{s.high_count} High{reset} | "
+            f"{yellow}{s.medium_count} Medium{reset} | "
+            f"{blue}{s.low_count} Low{reset} | "
+            f"{cyan}{s.info_count} Info{reset}"
+        ),
+        "=" * 60,
+        "",
+    ]
     return "\n".join(lines)
 
 
 def print_summary(result: ScanResult) -> None:
     """Print formatted scan summary."""
-    s = result.summary
-    print("\n" + "=" * 60)
-    print(f"{BOLD}SCAN SUMMARY{RESET}")
-    print("=" * 60)
-    print(f"Target:             {result.project_path}")
-    print(f"Scanned files:      {s.scanned_targets}")
-    print(f"Duration:           {s.scan_duration_seconds:.2f}s")
-    print("-" * 60)
-    print(
-        f"Findings ({s.total_findings}): "
-        f"{MAGENTA}{s.critical_count} Critical{RESET} | "
-        f"{RED}{s.high_count} High{RESET} | "
-        f"{YELLOW}{s.medium_count} Medium{RESET} | "
-        f"{BLUE}{s.low_count} Low{RESET} | "
-        f"{CYAN}{s.info_count} Info{RESET}"
-    )
-    print("=" * 60 + "\n")
+    print(format_summary(result, use_color=True))
 

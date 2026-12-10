@@ -375,3 +375,126 @@ def test_cli_scan_source_code_file(temp_dir):
     assert "Unsafe PyTorch Model Loading" in result.stdout
     assert "weights_only omitted" in result.stdout
 
+
+# ---------------------------------------------------------------------------
+# Stage 3 Regression Tests: Import Alias Resolution & Annotated Assignments
+# ---------------------------------------------------------------------------
+
+def test_aliased_torch_load_detected_and_safe_weights_only_allowed(source_scanner, temp_dir, default_config):
+    code_file = temp_dir / "torch_alias.py"
+    code_file.write_text(
+        "import torch as t\n"
+        "bad = t.load('model.pth')\n"
+        "good = t.load('model.pth', weights_only=True)\n",
+        encoding="utf-8",
+    )
+    findings = source_scanner.scan(code_file, default_config)
+    torch_findings = [f for f in findings if f.id == "DS-SRC-002"]
+    assert len(torch_findings) == 1
+    assert torch_findings[0].severity == Severity.HIGH
+    assert torch_findings[0].line_number == 2
+
+
+def test_aliased_and_from_imported_pickle_load(source_scanner, temp_dir, default_config):
+    code_file = temp_dir / "pickle_aliases.py"
+    code_file.write_text(
+        "import pickle as p\n"
+        "from pickle import load\n"
+        "from pickle import load as custom_load\n"
+        "fn = custom_load\n"
+        "m1 = p.load(f1)\n"
+        "m2 = load('model.pkl')\n"
+        "m3 = custom_load('model.pkl')\n"
+        "m4 = fn('model.pkl')\n",
+        encoding="utf-8",
+    )
+    findings = source_scanner.scan(code_file, default_config)
+    deser = [f for f in findings if f.id == "DS-SRC-001"]
+    assert len(deser) == 4
+    assert all(f.severity == Severity.CRITICAL for f in deser)
+    assert [f.line_number for f in deser] == [5, 6, 7, 8]
+
+
+def test_from_os_import_system_as_execute_no_execution(source_scanner, temp_dir, default_config):
+    marker = temp_dir / "should_not_exist.txt"
+    code_file = temp_dir / "os_alias.py"
+    code_file.write_text(
+        "from os import system as execute\n"
+        f"execute('touch {marker}')\n"
+        "execute(user_cmd)\n",
+        encoding="utf-8",
+    )
+    findings = source_scanner.scan(code_file, default_config)
+    shell_findings = [f for f in findings if f.id == "DS-SRC-006"]
+    assert len(shell_findings) == 2
+    assert all(f.severity == Severity.HIGH for f in shell_findings)
+    assert [f.line_number for f in shell_findings] == [2, 3]
+    assert not marker.exists()
+
+
+def test_annotated_secret_assignments_detected_and_redacted(source_scanner, temp_dir, default_config):
+    code_file = temp_dir / "ann_secrets.py"
+    code_file.write_text(
+        "api_key: str = 'sk-example-secret1234567890abcd'\n"
+        "password: str = 'SyntheticAnnPassword123'\n"
+        "token: str = 'SyntheticAnnToken987654'\n"
+        "self_holder.auth_token: str = 'SyntheticAttrToken112233'\n"
+        "uninitialized_key: str\n",
+        encoding="utf-8",
+    )
+    findings = source_scanner.scan(code_file, default_config)
+    secret_findings = [f for f in findings if f.id == "DS-SRC-004"]
+    assert len(secret_findings) == 4
+    assert all(f.severity == Severity.CRITICAL for f in secret_findings)
+    assert [f.line_number for f in secret_findings] == [1, 2, 3, 4]
+    for finding in secret_findings:
+        assert "***" in finding.evidence
+    joined = "\n".join(f.evidence or "" for f in secret_findings)
+    for raw in (
+        "sk-example-secret1234567890abcd",
+        "SyntheticAnnPassword123",
+        "SyntheticAnnToken987654",
+        "SyntheticAttrToken112233",
+    ):
+        assert raw not in joined
+
+
+def test_safe_imports_and_unrelated_functions_not_flagged(source_scanner, temp_dir, default_config):
+    code_file = temp_dir / "safe_imports.py"
+    code_file.write_text(
+        "import json\n"
+        "from my_loader import load\n"
+        "from my_runner import system as execute\n"
+        "from custom_ml import load_model\n"
+        "data = json.load(f)\n"
+        "cfg = load('settings.json')\n"
+        "execute('safe_internal_action')\n"
+        "m = load_model('custom.bin', safe_mode=False)\n",
+        encoding="utf-8",
+    )
+    findings = source_scanner.scan(code_file, default_config)
+    assert findings == []
+
+
+def test_reassigned_aliases_and_variable_shadowing(source_scanner, temp_dir, default_config):
+    code_file = temp_dir / "shadowing.py"
+    code_file.write_text(
+        "import torch as t\n"
+        "from pickle import load\n"
+        "from os import system as execute\n"
+        "\n"
+        "def helper(load):\n"
+        "    return load('safe_local.dat')\n"
+        "\n"
+        "def execute(cmd):\n"
+        "    return cmd\n"
+        "\n"
+        "execute('not_os_system')\n"
+        "res = [t.load(x) for t in safe_loaders]\n"
+        "t = SafeTorchWrapper()\n"
+        "t.load('safe_after_reassignment.pth')\n",
+        encoding="utf-8",
+    )
+    findings = source_scanner.scan(code_file, default_config)
+    assert findings == []
+
