@@ -1,6 +1,6 @@
 """Core domain models for DataSecure."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import List, Optional
 from pydantic import BaseModel, Field
@@ -93,7 +93,7 @@ class ScanSummary(BaseModel):
 class ScanResult(BaseModel):
     """Complete results of a scan execution."""
     project_path: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     findings: List[Finding] = Field(default_factory=list)
     summary: ScanSummary = Field(default_factory=ScanSummary)
 

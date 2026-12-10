@@ -124,6 +124,41 @@ def check_executable_masquerading(file_bytes: bytes, file_path: Path) -> Optiona
     return None
 
 
+_PICKLE_MARK = object()
+_PICKLE_UNKNOWN = object()
+_STRING_OPCODES = {
+    "SHORT_BINUNICODE",
+    "BINUNICODE",
+    "BINUNICODE8",
+    "UNICODE",
+    "STRING",
+    "BINSTRING",
+    "SHORT_BINSTRING",
+}
+_MARK_KEEP_RECEIVER_OPCODES = {"APPENDS", "SETITEMS", "ADDITEMS"}
+_MARK_PUSH_RESULT_OPCODES = {"LIST", "TUPLE", "DICT", "FROZENSET", "OBJ"}
+_MAX_SYMBOLIC_STACK = 50000
+_MAX_MEMO_ENTRIES = 50000
+
+
+def _pop_to_mark(stack: List[Any]) -> None:
+    """Pop symbolic stack items down to and including the nearest MARK sentinel."""
+    while stack:
+        item = stack.pop()
+        if item is _PICKLE_MARK:
+            return
+
+
+def _parse_global_pair(arg: Any) -> Optional[Tuple[str, str]]:
+    """Extract (module, name) pair from a GLOBAL or INST opcode argument."""
+    if not isinstance(arg, str):
+        return None
+    parts = arg.strip().split()
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    return None
+
+
 def inspect_pickle_stream(
     data: bytes,
     file_path: Path,
@@ -132,12 +167,20 @@ def inspect_pickle_stream(
 ) -> List[Finding]:
     """Perform bounded symbolic static inspection of a pickle opcode stream.
 
-    Never executes or reconstructs objects. Analyzes both GLOBAL and STACK_GLOBAL opcodes.
+    Never executes or reconstructs objects. Tracks symbolic stack and memo state
+    (POP, POP_MARK, DUP, MEMOIZE, PUT/BINPUT/LONG_BINPUT, GET/BINGET/LONG_BINGET)
+    and inspects GLOBAL, STACK_GLOBAL, and INST references.
     """
     findings: List[Finding] = []
-    stack: List[str] = []
+    stack: List[Any] = []
+    memo: Dict[int, Any] = {}
     seen_dangerous: Set[str] = set()
     opcode_count = 0
+
+    def _push(value: Any) -> None:
+        stack.append(value)
+        if len(stack) > _MAX_SYMBOLIC_STACK:
+            stack.pop(0)
 
     try:
         gen = pickletools.genops(data)
@@ -148,30 +191,82 @@ def inspect_pickle_stream(
 
             op_name = op.name
 
-            # Push string constants to the bounded symbolic stack
-            if op_name in {"SHORT_BINUNICODE", "BINUNICODE", "BINUNICODE8", "UNICODE", "STRING", "BINSTRING", "SHORT_BINSTRING"}:
+            # 1. String literals (candidate module/callable names for STACK_GLOBAL)
+            if op_name in _STRING_OPCODES:
                 if isinstance(arg, str):
-                    stack.append(arg)
+                    _push(arg)
                 elif isinstance(arg, bytes):
-                    stack.append(arg.decode("utf-8", errors="replace"))
-                if len(stack) > 500:
-                    stack.pop(0)
+                    _push(arg.decode("utf-8", errors="replace"))
+                else:
+                    _push(_PICKLE_UNKNOWN)
 
-            # Protocol 0-3: GLOBAL opcode provides 'module name' directly in arg
+            # 2. Stack mark & manipulation opcodes
+            elif op_name == "MARK":
+                _push(_PICKLE_MARK)
+
+            elif op_name == "POP":
+                if stack:
+                    stack.pop()
+
+            elif op_name == "POP_MARK":
+                _pop_to_mark(stack)
+
+            elif op_name == "DUP":
+                if stack:
+                    _push(stack[-1])
+
+            # 3. Memoization opcodes (store peeks top-of-stack; get pushes stored value)
+            elif op_name == "MEMOIZE":
+                if stack and len(memo) < _MAX_MEMO_ENTRIES:
+                    memo[len(memo)] = stack[-1]
+
+            elif op_name in {"PUT", "BINPUT", "LONG_BINPUT"}:
+                if stack and isinstance(arg, int) and (arg in memo or len(memo) < _MAX_MEMO_ENTRIES):
+                    memo[arg] = stack[-1]
+
+            elif op_name in {"GET", "BINGET", "LONG_BINGET"}:
+                val = memo.get(arg, _PICKLE_UNKNOWN) if isinstance(arg, int) else _PICKLE_UNKNOWN
+                _push(val)
+
+            # 4. Global import & instantiation opcodes
             elif op_name == "GLOBAL":
-                if isinstance(arg, str):
-                    parts = arg.strip().split()
-                    if len(parts) >= 2:
-                        mod, name = parts[0], parts[1]
-                        _check_and_record_global(mod, name, file_path, pos, seen_dangerous, findings)
+                pair = _parse_global_pair(arg)
+                if pair is not None:
+                    _check_and_record_global(pair[0], pair[1], file_path, pos, seen_dangerous, findings)
+                _push(_PICKLE_UNKNOWN)
 
-            # Protocol 4+: STACK_GLOBAL pops name and module from stack
+            elif op_name == "INST":
+                _pop_to_mark(stack)
+                pair = _parse_global_pair(arg)
+                if pair is not None:
+                    _check_and_record_global(pair[0], pair[1], file_path, pos, seen_dangerous, findings)
+                _push(_PICKLE_UNKNOWN)
+
             elif op_name == "STACK_GLOBAL":
                 if len(stack) >= 2:
                     name = stack.pop()
                     mod = stack.pop()
                     if isinstance(mod, str) and isinstance(name, str):
                         _check_and_record_global(mod, name, file_path, pos, seen_dangerous, findings)
+                else:
+                    stack.clear()
+                _push(_PICKLE_UNKNOWN)
+
+            # 5. Mark-consuming container & object opcodes
+            elif op_name in _MARK_KEEP_RECEIVER_OPCODES:
+                _pop_to_mark(stack)
+
+            elif op_name in _MARK_PUSH_RESULT_OPCODES:
+                _pop_to_mark(stack)
+                _push(_PICKLE_UNKNOWN)
+
+            # 6. All remaining fixed-arity opcodes (preserve exact stack depth)
+            else:
+                for _ in range(len(op.stack_before)):
+                    if stack:
+                        stack.pop()
+                for _ in range(len(op.stack_after)):
+                    _push(_PICKLE_UNKNOWN)
 
     except Exception as e:
         # Truncated or malformed pickle stream

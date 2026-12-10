@@ -8,6 +8,8 @@ from datasecure.configuration.config import DataSecureConfig
 from datasecure.core.models import Finding, ScanResult, ScanSummary
 from datasecure.scanners.base import BaseScanner
 from datasecure.scanners.dataset.scanner import DatasetScanner
+from datasecure.scanners.llm.prober import LLMProbeRunner
+from datasecure.scanners.llm.scanner import LLMScanner
 from datasecure.scanners.model.scanner import ModelScanner
 from datasecure.scanners.source_code.scanner import SourceCodeScanner
 
@@ -15,12 +17,18 @@ from datasecure.scanners.source_code.scanner import SourceCodeScanner
 class ScanEngine:
     """Coordinates file discovery and execution of registered security scanners."""
 
-    def __init__(self, scanners: Optional[List[BaseScanner]] = None):
+    def __init__(
+        self,
+        scanners: Optional[List[BaseScanner]] = None,
+        llm_prober: Optional[LLMProbeRunner] = None,
+    ):
         self.scanners: List[BaseScanner] = scanners or [
             DatasetScanner(),
             SourceCodeScanner(),
             ModelScanner(),
+            LLMScanner(),
         ]
+        self.llm_prober = llm_prober or LLMProbeRunner()
 
     def register_scanner(self, scanner: BaseScanner) -> None:
         """Register a new scanner with the engine."""
@@ -63,6 +71,10 @@ class ScanEngine:
                             matched = True
                     if matched:
                         scanned_count += 1
+
+        if (category is None or category == "llm") and config.llm.enabled and config.llm.endpoint_url:
+            findings.extend(self.llm_prober.run_probes(config))
+            scanned_count += 1
 
         duration = time.time() - start_time
         summary = ScanSummary.from_findings(findings, scanned_targets=scanned_count, duration=duration)

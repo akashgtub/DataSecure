@@ -35,6 +35,9 @@ class LLMScannerConfig(BaseModel):
     """Configuration specific to active LLM safety testing."""
     enabled: bool = False
     endpoint_url: Optional[str] = None
+    model_name: Optional[str] = None
+    api_key_env: Optional[str] = None
+    timeout_seconds: float = 10.0
     prompt_injection_tests: bool = True
     jailbreak_tests: bool = True
     system_leakage_tests: bool = True

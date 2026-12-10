@@ -61,7 +61,7 @@ def test_dangerous_global_in_pickle(model_scanner, temp_dir, default_config):
 
 def test_dangerous_stack_global_protocol_4(model_scanner, temp_dir, default_config):
     # Pickle protocol 4 with STACK_GLOBAL calling subprocess.Popen
-    payload = b"\x80\x04\x8c\nsubprocess\x92\x8c\x05Popen\x92\x93(S'cmd'\ntR."
+    payload = b"\x80\x04\x8c\nsubprocess\x94\x8c\x05Popen\x94\x93(S'cmd'\ntR."
     malicious_pkl = temp_dir / "stack_global.pkl"
     malicious_pkl.write_bytes(payload)
 
@@ -93,6 +93,99 @@ def test_malformed_pickle_stream(model_scanner, temp_dir, default_config):
     malformed_findings = [f for f in findings if f.id == "DS-MOD-005"]
     assert len(malformed_findings) >= 1
     assert malformed_findings[0].severity == Severity.MEDIUM
+
+
+def test_pickle_memoize_binget_pop_bypass_regression(model_scanner, temp_dir, default_config):
+    # Exact bypass payload from the security audit:
+    # MEMOIZE 'os' (0), POP, MEMOIZE 'system' (1), POP, MEMOIZE 'safe' (2), POP, BINGET 0, BINGET 1, STACK_GLOBAL
+    payload = b"\x80\x04\x8c\x02os\x940\x8c\x06system\x940\x8c\x04safe\x940h\x00h\x01\x93."
+    pkl_file = temp_dir / "audit_bypass.pkl"
+    pkl_file.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_file, default_config)
+    crit_findings = [f for f in findings if f.id == "DS-MOD-001"]
+    assert len(crit_findings) == 1
+    assert crit_findings[0].severity == Severity.CRITICAL
+    assert "os.system" in crit_findings[0].evidence
+
+
+def test_pickle_binput_long_binput_binget_long_binget(model_scanner, temp_dir, default_config):
+    # Protocol 4 with BINPUT, LONG_BINPUT, POP, BINGET, LONG_BINGET, STACK_GLOBAL -> subprocess.Popen
+    payload = b"\x80\x04\x8c\nsubprocessq\x050\x8c\x05Popenr\x06\x00\x00\x000\x8c\x05other0h\x05j\x06\x00\x00\x00\x93."
+    pkl_file = temp_dir / "long_binput_bypass.pkl"
+    pkl_file.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_file, default_config)
+    crit_findings = [f for f in findings if f.id == "DS-MOD-001"]
+    assert len(crit_findings) == 1
+    assert "subprocess.Popen" in crit_findings[0].evidence
+
+
+def test_pickle_put_get_dup_and_pop_mark_stack_tracking(model_scanner, temp_dir, default_config):
+    # Combines PUT/GET, MEMOIZE/BINGET, DUP, MARK/POP_MARK before STACK_GLOBAL (builtins.eval)
+    payload = (
+        b"\x80\x04"
+        b"\x8c\x08builtinsp10\n0"       # SHORT_BINUNICODE 'builtins', PUT 10, POP
+        b"\x8c\x04eval\x940"            # SHORT_BINUNICODE 'eval', MEMOIZE (1), POP
+        b"(\x8c\x05dummy\x8c\x04more1"  # MARK, 'dummy', 'more', POP_MARK
+        b"g10\n"                        # GET 10 -> 'builtins'
+        b"\x8c\x04noop0"                # 'noop', POP
+        b"h\x01"                        # BINGET 1 -> 'eval'
+        b"20"                           # DUP, POP (stack top remains 'eval')
+        b"\x93."                        # STACK_GLOBAL, STOP
+    )
+    pkl_file = temp_dir / "put_get_dup_popmark.pkl"
+    pkl_file.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_file, default_config)
+    crit_findings = [f for f in findings if f.id == "DS-MOD-001"]
+    assert len(crit_findings) == 1
+    assert "builtins.eval" in crit_findings[0].evidence
+
+
+def test_pickle_inst_opcode_detected(model_scanner, temp_dir, default_config):
+    # Protocol 0 INST opcode referencing os.system
+    payload = b"(S'echo never_run'\nios\nsystem\n."
+    pkl_file = temp_dir / "inst_exploit.pkl"
+    pkl_file.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_file, default_config)
+    crit_findings = [f for f in findings if f.id == "DS-MOD-001"]
+    assert len(crit_findings) == 1
+    assert "os.system" in crit_findings[0].evidence
+
+
+def test_safe_pickle_with_memo_dup_and_pop_no_false_positive(model_scanner, temp_dir, default_config):
+    # Safe tensor reconstruction globals using MEMOIZE, POP, DUP, BINGET, and STACK_GLOBAL
+    payload = (
+        b"\x80\x04"
+        b"\x8c\x0ctorch._utils\x940"
+        b"\x8c\x12_rebuild_tensor_v2\x940"
+        b"\x8c\x0cunrelated_id200"     # 'unrelated_id', DUP, POP, POP (stack empty)
+        b"h\x00h\x01\x93"             # STACK_GLOBAL -> torch._utils._rebuild_tensor_v2
+        b"0"                          # POP result
+        b"\x8c\x0bcollections\x8c\x0bOrderedDict\x93)\x81."
+    )
+    pkl_file = temp_dir / "safe_memo_stack_global.pkl"
+    pkl_file.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_file, default_config)
+    crit_findings = [f for f in findings if f.id == "DS-MOD-001"]
+    assert len(crit_findings) == 0
+    advisories = [f for f in findings if f.id == "DS-MOD-002"]
+    assert len(advisories) == 1
+
+
+def test_truncated_pickle_with_memoized_dangerous_global(model_scanner, temp_dir, default_config):
+    # Dangerous memoized STACK_GLOBAL followed by truncated opcode stream
+    payload = b"\x80\x04\x8c\x02os\x940\x8c\x06system\x940h\x00h\x01\x93\x8c\x10truncated_str"
+    pkl_file = temp_dir / "truncated_exploit.pkl"
+    pkl_file.write_bytes(payload)
+
+    findings = model_scanner.scan(pkl_file, default_config)
+    ids = {f.id for f in findings}
+    assert "DS-MOD-001" in ids
+    assert "DS-MOD-005" in ids
 
 
 # ---------------------------------------------------------------------------
