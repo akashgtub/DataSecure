@@ -7,6 +7,7 @@ name = "datasecure"
 version = "0.1.0"
 description = "AI Security Scanning Tool for datasets, models, code, and configurations."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.9"
 authors = [
     { name = "DataSecure Team" }
@@ -14,6 +15,7 @@ authors = [
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
     "Topic :: Security",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
