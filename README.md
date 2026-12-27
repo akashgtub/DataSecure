@@ -11,7 +11,7 @@ AI/ML pipelines handle datasets, source code, model files, and configurations. T
 - Potential data poisoning.
 - Unsafe serialized model files.
 - Vulnerable Python code.
-- Insecure LLM configurations.
+- Insecure LLM configurations
 
 Traditional security scanners may not cover all these AI/ML-specific risks.
 
